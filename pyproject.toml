@@ -72,6 +72,9 @@ dev = [
 
 [tool.uv]
 exclude-newer = "5 days"
+# 2026-10-23 local: certifi 2026.10.19 removes the compromised eMudhra intermediates; security fix
+# outranks the cooldown. Drop this once the 5-day window has passed (after 2026-10-24).
+exclude-newer-package = { certifi = "2026-10-24T00:00:00Z" }
 
 [tool.uv.workspace]
 members = [

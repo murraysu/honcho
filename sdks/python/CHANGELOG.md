@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `filter_bot_records()` counts Slack's labeled mention, `<@U123|name>`, as a mention of the bot, as it does `<@U123>`, so a bot a person mentions that way keeps its answer
+
+## [2.11.0] - 2026-12-03
+
+### Added
+
+- Iterating a list page (`for item in page`, `async for item in page`) reads every page after the first in cursor mode when the server sends `next_cursor`: each request seeks past the last row read and runs no count, so a long walk is faster and does not skip or repeat rows when the list changes during it. Servers that predate cursor mode are still walked by page number, and `get_next_page()` stays in offset mode. Requires Honcho v3.8.0+ for cursor mode (#1619)
+- `page.total_kind` says what `page.total` is: `"exact"`, `"estimate"` (a background count past the server's count limit), `"at_least"` or `"at_most"`. Display anything but `"exact"` as approximate. For older servers it is `"at_least"` past 100,000 and `"exact"` otherwise. `page.next_cursor` returns the cursor that reads the rest of the list (#1619)
+- `Honcho.experimental_features()` (and `aio.experimental_features()`) lists the server's experimental features, each with its name, description and whether the server has it on. Needs no workspace. Requires a server with `GET /v3/experimental` (#1662)
+- Ingest suggestions (experimental): `ingest_refresh_suggestions()`, `ingest_suggestions()`, `ingest_accept_suggestion()` and `ingest_dismiss_suggestion()` refresh, list, accept and dismiss the server's suggestions of which imported accounts are one person. A person on an ingest record takes `handle`, `aliases` (up to 10) and `email`, used only for suggestions. Requires Honcho v3.8.0+ (#1626)
+- Ingest (experimental): `ingest_suggestions(kind=...)` lists one kind: `same_person`, `bot` (an account that looks like a bot its source didn't flag) or `noisy_session` (a session whose records come mostly from bots). `IngestSuggestion` gains `excluded`, `keeps` (the person accepting a same-person suggestion keeps) and `session` (`IngestSuggestionSession`), and `IngestSuggestionCounts` gains `bots` and `noisy_sessions`. Accepting a bot or noisy-session suggestion with `ingest_accept_suggestion()` stops modeling it. Sync and async (#1630)
+- Ingest (experimental): `ingest_undo_suggestion()` takes back a link the organizer applied or a person accepted during the dry run, returning `IngestSuggestionUndone`, and `ingest_decisions(peer=...)` lists the workspace's decision log as `IngestDecision` items. `IngestLinkResponse` and `IngestUnlinkResponse` gain `moved_records` and `sessions`, `IngestSuggestion.status` can be `applied`, `OrganizerConfiguration.apply` turns the organizer's own links off, and `OrganizerConfiguration.model_enabled` its model work; `ingest_suggestions(status="applied")` lists the links the organizer made. Sync and async (#1630, #1670)
+
+## [2.10.0] - 2026-11-24
+
+### Added
+
+- Ingest (experimental): `Honcho(auto=True)` creates its workspace as an auto workspace, and `ingest()` sends source records to it, validated with the server's rules and 100 per request, returning one result per record. `ingest_derive()` releases records sent with `derive="later"`, `ingest_status()`, `ingest_people()` and `ingest_sessions()` show what an import became, and `ingest_link()`, `ingest_unlink()` and `ingest_reset()` merge one person's accounts and start an import over. Sync and async. `IngestRecord` and the other ingest types are exported. Requires Honcho v3.7.0+ (#1608, #1622)
+- `filter_bot_records(records, keep=...)` holds back bot records no person interacted with. With the default, `"interacted"`, a bot's record is kept only when a person is in its reply chain or @-mentions the bot in the same conversation; `"all"` and `"none"` keep every bot record or none (#1611)
+- `SessionPeerConfig.joined_at` sets when a peer joined a session, in `honcho.session(peers=...)`, `session.add_peers()`, `session.set_peers()` and `session.set_peer_configuration()` (sync and async). Set it when importing messages with their original dates: a search with `peer_perspective` only returns messages created at or after the peer's join time. Write-only, so `get_peer_configuration()` does not return it. Requires Honcho v3.7.0+ (#1613)
+- `honcho.dreams()` takes `filters`, for example a `started_at` range. Requires Honcho v3.7.0+ (#1604)
+
+## [2.9.0] - 2026-11-05
+
+### Added
+
+- `honcho.dreams()` and `honcho.get_dream()` (sync and async) read Representation History: the dream runs over a workspace's representations, newest first and filterable by `observed` and `observer`, and one run's created conclusions with their sources, removed conclusions, and peer-card change. `pruned_at` marks a run that retention cut down to the created conclusions that still exist. New response types `DreamRunResponse` and `DreamRunDetailResponse`. Requires Honcho v3.6.0+ (#1542)
+
+## [2.8.0] - 2026-10-29
+
+### Added
+
+- `honcho.sessions()` takes `scope`, `in_no_scope` and `include_scopes` (sync and async). `scope` lists only that scope's sessions, `in_no_scope=True` only sessions in no scope, and `include_scopes=True` sets `Session.scopes` (and `SessionResponse.scopes`) to the names of the scopes each listed session is in. Requires Honcho v3.5.0+ (#1477)
+- `honcho.scopes()` takes `filters` (e.g. `{"id": {"icontains": "sup"}}`, matching the scope name) and `include_session_count` (sync and async). With `include_session_count=True`, `Scope.session_count` (and `ScopeResponse.session_count`) holds each listed scope's member session count. Requires Honcho v3.5.0+ (#1478)
+- `Scope.remove_sessions()` (sync and async) removes up to 100 sessions from a scope in one request. All-or-nothing if any session doesn't exist; sessions that aren't members are ignored. Requires Honcho v3.5.0+ (#1480)
+- `Conclusion.source_message_ids`: the messages the deriver cited as evidence for an explicit conclusion (Honcho v3.5.0+). None for derived levels, and for conclusions recorded before citations existed until a later derivation of the same conclusion merges citations into them. Filter with `{"source_message_ids": {"contains": "<message_id>"}}` to find the conclusions that cite a message as evidence (#935)
+
+### Changed
+
+- `set_configuration()` on the client replaces the whole workspace configuration (Honcho v3.5.0+), so `set_configuration(WorkspaceConfiguration())` clears explicit settings and uses system defaults; settings left out are removed. `refresh()` on the client reloads its typed configuration along with metadata (#1458)
+
+### Security
+
+- Requires `certifi` 2026.10.19 or newer, the first CA bundle without the emSign root behind the compromised eMudhra intermediates. The client verifies TLS with httpx's default, which reads certifi, so upgrading the SDK now upgrades the bundle in the app's environment too. An app that pins an older `certifi` must raise that pin to upgrade (#1453)
+
+## [2.7.0] - 2026-10-20
+
+### Added
+
+- `uid` on `Peer`, `Session` and the `Honcho` client (the workspace), plus on `PeerResponse`, `SessionResponse` and `WorkspaceResponse`: the immutable identifier the server assigns, next to the client-chosen `id`. Set from any API response that returns the object, and `None` before the first fetch or against servers that don't return it (#1394)
+
+### Fixed
+
+- The async client (`.aio`) builds a new `httpx.AsyncClient` when the running event loop changes, instead of reusing the first loop's client on every later loop. A `Honcho` kept across `asyncio.run()` calls (a module-level client in a Lambda handler, a sync view or a CLI) no longer fails its first request on a new loop with `ConnectionError: Event loop is closed` when the previous loop left a pooled connection, sometimes after the write had been stored. A client set directly on `_async_http` is still used as is, and each thread running its own loop should use its own `Honcho` (#1357)
+
 ## [2.6.0] - 2026-10-07
 
 ### Added

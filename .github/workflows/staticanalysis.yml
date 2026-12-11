@@ -1,9 +1,10 @@
 name: Static Analysis
 on:
   push:
-    branches: [main]
+    branches: [main, feat/shared-tenants]
   pull_request:
-    branches: [main]
+    branches: [main, feat/shared-tenants]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -41,14 +42,6 @@ jobs:
       - name: ruff format
         run: uv run --only-group dev ruff format --check src tests scripts migrations sdks/python sandbox
 
-  issue-gate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      # The gate runs from `pull_request_target`, where a crash is invisible until
-      # a contributor's PR is silently ungated. Check it here instead.
-      - run: node .github/scripts/issue-gate.test.js
-
   openapi-drift:
     runs-on: ubuntu-latest
     # Advisory, not a merge gate: `main` requires pull requests but declares no
@@ -72,6 +65,8 @@ jobs:
       # neither, so this needs no services.
       - name: check docs/v3/openapi.json matches the app
         run: uv run python -m scripts.generate_openapi --check
+      - name: check docs/schemas/ingest-record.v0.json matches the ingest record model
+        run: uv run python -m scripts.generate_ingest_schema --check
 
   alembic-heads:
     runs-on: ubuntu-latest

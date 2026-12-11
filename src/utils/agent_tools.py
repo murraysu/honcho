@@ -4,6 +4,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -12,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models, schemas
 from src.config import settings
+from src.crud.dream_history import DreamHistoryTarget
+from src.crud.lifecycle import live_message_row
 from src.dependencies import tracked_db
 from src.embedding_client import EmbeddingTokenLimitError, embedding_client
 from src.exceptions import ResourceNotFoundException
@@ -37,6 +40,8 @@ from src.utils.representation import (
     allowlist_safe_levels,
 )
 from src.utils.sanitization import strip_nul
+from src.utils.scopes import is_scope_peer_name
+from src.utils.summarizer import get_recent_peer_summaries
 from src.utils.types import ToolResult, embedding_call_purpose, get_current_iteration
 
 logger = logging.getLogger(__name__)
@@ -73,6 +78,86 @@ def _validate_peer_card_entry(line: str) -> bool:
             body = line[len(prefix_with_space) :].strip()
             return bool(body)
     return False
+
+
+def _peer_card_entry_key(line: str) -> str:
+    """Case- and whitespace-insensitive identity of a peer card entry."""
+    return " ".join(line.lower().split())
+
+
+# Rejected entries echoed back to the model so it can correct them; capped to
+# keep the tool response small.
+_REJECTED_SAMPLE_CAP = 3
+_REJECTED_SAMPLE_LINE_LIMIT = 120
+
+
+@dataclass
+class _NormalizedPeerCardEntries:
+    """Peer card entries after NUL stripping, validation and dedupe."""
+
+    entries: list[str]
+    rejected_count: int
+    rejected_samples: list[str]
+
+    def rejection_feedback(self, scope: str) -> str:
+        """Build a self-correction hint for the model.
+
+        Args:
+            scope: Grammar glue, either "all N" or e.g. "3 of 12".
+        """
+        samples_block = ""
+        if self.rejected_samples:
+            sample_lines = "\n".join(f"  - {s!r}" for s in self.rejected_samples)
+            extra = (
+                f" (+{self.rejected_count - len(self.rejected_samples)} more)"
+                if self.rejected_count > len(self.rejected_samples)
+                else ""
+            )
+            samples_block = f" Examples of rejected entries{extra}:\n{sample_lines}"
+        return (
+            f"Rejected {scope} entries for failing structural validation. "
+            + "Each entry must start with one of `IDENTITY: `, `ATTRIBUTE: `, "
+            + "`RELATIONSHIP: `, or `INSTRUCTION: ` and stay under the per-entry "
+            + f"length cap.{samples_block}"
+        )
+
+
+def _as_str_list(raw: Any) -> list[str]:
+    """Read a tool argument that should be a list of strings."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(item) for item in cast(list[Any], raw)]
+    return [str(raw)]
+
+
+def _normalize_peer_card_entries(items: list[str]) -> _NormalizedPeerCardEntries:
+    """Strip, validate and deduplicate entries a model sent for the peer card."""
+    result = _NormalizedPeerCardEntries(
+        entries=[], rejected_count=0, rejected_samples=[]
+    )
+    seen: set[str] = set()
+    for item in items:
+        # Strip NUL first: jsonb rejects it, and the checks below (emptiness,
+        # body, length cap, dedupe) must judge the text that gets stored.
+        line = strip_nul(item).strip()
+        if not line:
+            continue
+        if not _validate_peer_card_entry(line):
+            result.rejected_count += 1
+            if len(result.rejected_samples) < _REJECTED_SAMPLE_CAP:
+                result.rejected_samples.append(line[:_REJECTED_SAMPLE_LINE_LIMIT])
+            logger.info(
+                "Rejecting peer card entry (no allowed prefix, empty body, or over length cap): %r",
+                line[:80],
+            )
+            continue
+        key = _peer_card_entry_key(line)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.entries.append(line)
+    return result
 
 
 def _normalized_observation_input(
@@ -264,6 +349,23 @@ def _truncate_tool_output(
     return truncated, original_chars, True
 
 
+def _describe_tool_error(error: Exception) -> str:
+    """Bounded description of `error`, safe to hand back to the model.
+
+    Exception text is unbounded and not written for the model: SQLAlchemy
+    appends the full statement and its bound parameters, which for a query with
+    tens of thousands of parameters runs to millions of characters. It gets the
+    same budget as successful tool output.
+    """
+    message = str(error).strip()
+    max_chars = settings.LLM.MAX_TOOL_OUTPUT_CHARS
+    if len(message) > max_chars:
+        message = (
+            message[:max_chars] + f"… [truncated {len(message) - max_chars:,} chars]"
+        )
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
 def _truncation_metadata(was_truncated: bool, original_chars: int) -> dict[str, Any]:
     """`ToolResult.metadata` fields that `AgentToolCallCompletedEvent` reads
     to report truncation; empty when the output was not clamped."""
@@ -406,6 +508,34 @@ TOOLS: dict[str, dict[str, Any]] = {
                 },
             },
             "required": ["content"],
+        },
+    },
+    "edit_peer_card": {
+        "name": "edit_peer_card",
+        "description": (
+            "Add, remove, or replace individual peer card entries without resending the whole card. "
+            "Entries follow the same rules as `update_peer_card`: each starts with `IDENTITY: `, "
+            "`ATTRIBUTE: `, `RELATIONSHIP: `, or `INSTRUCTION: ` followed by one concise fact. "
+            "To replace an entry, put its current text in `remove` and the new text in `add` in the same call. "
+            "If any `remove` entry is not on the card, the whole edit is refused, so a replacement never "
+            "leaves both the old and the new entry. "
+            f"The card holds at most {MAX_PEER_CARD_FACTS} entries. An edit that would go over is refused, "
+            "so when the card is full, remove the entries that matter least in the same call that adds new ones."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "add": {
+                    "type": "array",
+                    "description": "Entries to add to the card.",
+                    "items": {"type": "string"},
+                },
+                "remove": {
+                    "type": "array",
+                    "description": "Entries to remove, copied exactly from the current card.",
+                    "items": {"type": "string"},
+                },
+            },
         },
     },
     "search_memory": {
@@ -564,6 +694,29 @@ TOOLS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "get_session_summaries": {
+        "name": "get_session_summaries",
+        "description": (
+            "Read the summaries of the sessions the peer took part in most recently, newest first. "
+            "A summary is written from the whole conversation rather than retrieved by a query, "
+            "so it shows what the peer actually said and did. Use offset to page back to older sessions."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Number of sessions to read (default: 5, max: 10)",
+                    "default": 5,
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Number of most recent sessions to skip, to page back to older ones (default: 0)",
+                    "default": 0,
+                },
+            },
+        },
+    },
     "delete_observations": {
         "name": "delete_observations",
         "description": "Delete observations by their IDs. Use the exact ID shown in [id:xxx] format from search results. Example: if observation shows '[id:abc123XYZ]', pass 'abc123XYZ' to delete it.",
@@ -713,6 +866,7 @@ DEDUCTION_SPECIALIST_TOOLS: list[dict[str, Any]] = [
     # Action tools
     TOOLS["create_observations_deductive"],
     TOOLS["delete_observations"],
+    TOOLS["edit_peer_card"],
     TOOLS["update_peer_card"],
 ]
 
@@ -730,14 +884,16 @@ INDUCTION_SPECIALIST_TOOLS: list[dict[str, Any]] = [
 ]
 
 # Tools for the card-refresh specialist (card_refresh dream type).
-# Card-only maintenance: discovery plus update_peer_card. Deliberately
+# Card-only maintenance: discovery plus the card writes. Deliberately
 # excludes every observation-mutating tool (create_observations*,
 # delete_observations) — a card refresh must never touch observations.
 CARD_REFRESH_SPECIALIST_TOOLS: list[dict[str, Any]] = [
     # Discovery tools
     TOOLS["get_recent_observations"],
     TOOLS["search_memory"],
-    # Action tool
+    TOOLS["get_session_summaries"],
+    # Action tools
+    TOOLS["edit_peer_card"],
     TOOLS["update_peer_card"],
 ]
 
@@ -834,6 +990,7 @@ async def create_observations(
     message_created_at: str,
     run_id: str | None = None,
     parent_category: str | None = None,
+    history: DreamHistoryTarget | None = None,
 ) -> ObservationsCreatedResult:
     """
     Create multiple observations (documents) in the memory system in a single call.
@@ -851,6 +1008,7 @@ async def create_observations(
         run_id: Agent run id, threaded onto the embedding-call ContextVar so
             EmbeddingCallCompletedEvents emitted here can be joined back to
             the originating agent run.
+        history: Dream run to record the created and replaced conclusions to
 
     Returns:
         ObservationsCreatedResult with created count and any per-observation failures
@@ -887,12 +1045,14 @@ async def create_observations(
 
     # Ensure collection exists (short DB scope)
     async with tracked_db("create_observations.collection") as db:
-        await crud.get_or_create_collection(
+        collection_result = await crud.get_or_create_collection(
             db,
             workspace_name,
             observer=observer,
             observed=observed,
         )
+        await db.commit()
+        await collection_result.post_commit()
 
     # Compute embeddings (no DB needed)
     contents = [obs.content for obs in normalized_observations]
@@ -977,16 +1137,18 @@ async def create_observations(
     accepted: list[schemas.DocumentCreate] = []
     if documents:
         async with tracked_db("create_observations.save") as db:
-            accepted = (
-                await crud.create_documents(
-                    db,
-                    documents=documents,
-                    workspace_name=workspace_name,
-                    observer=observer,
-                    observed=observed,
-                    deduplicate=settings.DERIVER.DEDUPLICATE,
-                )
-            ).created_documents
+            create_result = await crud.create_documents(
+                db,
+                documents=documents,
+                workspace_name=workspace_name,
+                observer=observer,
+                observed=observed,
+                deduplicate=settings.DERIVER.DEDUPLICATE,
+                history=history,
+            )
+            await db.commit()
+            await create_result.post_commit()
+            accepted = create_result.created_documents
         logger.info(
             "Created %d observations in %s/%s/%s",
             len(accepted),
@@ -1122,11 +1284,16 @@ async def get_observation_context(
     if deny:
         return []
 
-    # Use a CTE to get seq_in_session values for target messages
+    # Use a CTE to get (session_name, seq_in_session) for target messages
     stmt = (
-        select(models.Message.seq_in_session)
+        select(
+            models.Message.tenant_id,
+            models.Message.session_name,
+            models.Message.seq_in_session,
+        )
         .where(models.Message.workspace_name == workspace_name)
         .where(models.Message.public_id.in_(message_ids))
+        .where(live_message_row())
     )
 
     if session_name:
@@ -1136,21 +1303,33 @@ async def get_observation_context(
 
     target_seqs_cte = stmt.cte("target_seqs")
 
-    # Query messages where seq_in_session is within ±1 of any target sequence
-    # We use EXISTS with arithmetic to check if the message is adjacent to any target
+    # Query messages within ±1 seq of a target in the target's own session.
+    # region ai
+    # seq_in_session is per-session, so the neighbour test must also match the
+    # session: without it, a call with no session_name (peer-scoped) pulls the
+    # seq±1 rows of every other session the observer can see. Ordered by
+    # session first so a peer-scoped result keeps each session's turns
+    # together for the transcript it feeds.
+    # endregion
     stmt = (
         select(models.Message)
         .where(models.Message.workspace_name == workspace_name)
+        .where(live_message_row())
         .where(
             select(target_seqs_cte.c.seq_in_session)
+            .where(target_seqs_cte.c.tenant_id == models.Message.tenant_id)
+            .where(target_seqs_cte.c.session_name == models.Message.session_name)
             .where(
-                (
-                    target_seqs_cte.c.seq_in_session - models.Message.seq_in_session
-                ).between(-1, 1)
+                models.Message.seq_in_session.between(
+                    target_seqs_cte.c.seq_in_session - 1,
+                    target_seqs_cte.c.seq_in_session + 1,
+                )
             )
             .exists()
         )
-        .order_by(models.Message.seq_in_session.asc())
+        .order_by(
+            models.Message.session_name.asc(), models.Message.seq_in_session.asc()
+        )
     )
 
     if session_name:
@@ -1192,6 +1371,10 @@ class ToolContext:
     # they loaded; `dataclasses.replace` copies of this context share the same
     # accumulator, so delegating handlers reach it without extra wiring.
     evidence: EvidenceAccumulator | None = None
+    # Set only for dream specialists whose run is recorded for Representation
+    # History. Write handlers record their changes to it in the same
+    # transaction as the change.
+    history: DreamHistoryTarget | None = None
 
 
 def _normalize_observation_id(obs_id: str) -> str:
@@ -1375,6 +1558,7 @@ async def _handle_create_observations_impl(
             message_created_at=message_created_at,
             run_id=ctx.run_id,
             parent_category=ctx.parent_category,
+            history=ctx.history,
         )
 
     # Merge validation and embedding failures
@@ -1473,40 +1657,9 @@ async def _handle_update_peer_card(
 
     # Normalize, validate structure, and deduplicate to keep peer cards bounded
     # and on-spec.
-    normalized_peer_card: list[str] = []
-    seen: set[str] = set()
-    rejected_count = 0
-    # Keep a small sample of rejected entries to surface back to the model so it
-    # can self-correct on a retry. Capped to avoid bloating the tool response.
-    rejected_samples: list[str] = []
-    _REJECTED_SAMPLE_CAP = 3
-    _REJECTED_SAMPLE_LINE_LIMIT = 120
-    items = (
-        cast(list[str], raw_peer_card_content)
-        if isinstance(raw_peer_card_content, list)
-        else [str(raw_peer_card_content)]
-    )
-    for item in items:
-        line = str(item).strip()
-        if not line:
-            continue
-
-        if not _validate_peer_card_entry(line):
-            rejected_count += 1
-            if len(rejected_samples) < _REJECTED_SAMPLE_CAP:
-                rejected_samples.append(line[:_REJECTED_SAMPLE_LINE_LIMIT])
-            logger.info(
-                "Rejecting peer card entry (no allowed prefix, empty body, or over length cap): %r",
-                line[:80],
-            )
-            continue
-
-        # Case-insensitive dedupe with whitespace normalization.
-        normalized_key = " ".join(line.lower().split())
-        if normalized_key in seen:
-            continue
-        seen.add(normalized_key)
-        normalized_peer_card.append(line)
+    normalized = _normalize_peer_card_entries(_as_str_list(raw_peer_card_content))
+    normalized_peer_card = normalized.entries
+    rejected_count = normalized.rejected_count
 
     if rejected_count:
         logger.info(
@@ -1515,25 +1668,6 @@ async def _handle_update_peer_card(
             ctx.observer,
             ctx.observed,
             rejected_count,
-        )
-
-    def _format_rejection_feedback(scope: str) -> str:
-        """Build a self-correction hint for the model. `scope` is grammar glue:
-        either "all" (every entry rejected) or e.g. "3 of 12" (partial)."""
-        samples_block = ""
-        if rejected_samples:
-            sample_lines = "\n".join(f"  - {s!r}" for s in rejected_samples)
-            extra = (
-                f" (+{rejected_count - len(rejected_samples)} more)"
-                if rejected_count > len(rejected_samples)
-                else ""
-            )
-            samples_block = f" Examples of rejected entries{extra}:\n{sample_lines}"
-        return (
-            f"Rejected {scope} entries for failing structural validation. "
-            "Each entry must start with one of `IDENTITY: `, `ATTRIBUTE: `, "
-            "`RELATIONSHIP: `, or `INSTRUCTION: ` and stay under the per-entry "
-            f"length cap.{samples_block}"
         )
 
     # Don't clear the peer card if all content normalized to empty or every
@@ -1545,7 +1679,7 @@ async def _handle_update_peer_card(
             rejected_count,
         )
         if rejected_count:
-            return _format_rejection_feedback(f"all {rejected_count}")
+            return normalized.rejection_feedback(f"all {rejected_count}")
         return "Peer card content was empty after normalization, no update performed."
 
     if len(normalized_peer_card) > MAX_PEER_CARD_FACTS:
@@ -1558,13 +1692,16 @@ async def _handle_update_peer_card(
         normalized_peer_card = normalized_peer_card[:MAX_PEER_CARD_FACTS]
 
     async with ctx.db_lock, tracked_db("tool.update_peer_card") as db:
-        await crud.set_peer_card(
+        card_write = await crud.set_peer_card(
             db,
             workspace_name=ctx.workspace_name,
             peer_card=normalized_peer_card,
             observer=ctx.observer,
             observed=ctx.observed,
+            history=ctx.history,
         )
+        await db.commit()
+        await card_write.post_commit()
     logger.info(
         f"Updated peer card for {ctx.workspace_name}/{ctx.observer}/{ctx.observed}"
     )
@@ -1599,13 +1736,164 @@ async def _handle_update_peer_card(
         # silently losing them.
         accepted = len(normalized_peer_card)
         total = accepted + rejected_count
-        success_content = f"{success_content} {_format_rejection_feedback(f'{rejected_count} of {total}')}"
+        success_content = f"{success_content} {normalized.rejection_feedback(f'{rejected_count} of {total}')}"
     return ToolResult(
         content=success_content,
         metadata={
             "peer_card_updated": True,
             "facts_count": len(normalized_peer_card),
             "rejected_count": rejected_count,
+        },
+    )
+
+
+async def _handle_edit_peer_card(
+    ctx: ToolContext, tool_input: dict[str, Any]
+) -> "str | ToolResult":
+    """Handle edit_peer_card: add and remove single entries in one write."""
+    if ctx.configuration is not None and not ctx.configuration.peer_card.create:
+        logger.info(
+            "Peer card creation disabled for %s, skipping edit",
+            ctx.workspace_name,
+        )
+        return (
+            "Peer card creation is disabled for this workspace/session configuration."
+        )
+
+    additions = _normalize_peer_card_entries(_as_str_list(tool_input.get("add")))
+    removals = [
+        line
+        for line in (
+            strip_nul(item).strip() for item in _as_str_list(tool_input.get("remove"))
+        )
+        if line
+    ]
+    if not additions.entries and not removals:
+        if additions.rejected_count:
+            return additions.rejection_feedback(f"all {additions.rejected_count}")
+        return "Nothing to edit: pass entries in `add` or `remove`."
+
+    removal_keys = {_peer_card_entry_key(line) for line in removals}
+    async with ctx.db_lock, tracked_db("tool.edit_peer_card") as db:
+        current = (
+            await crud.get_peer_card_for_update(
+                db,
+                ctx.workspace_name,
+                observer=ctx.observer,
+                observed=ctx.observed,
+            )
+            or []
+        )
+        current_keys = {_peer_card_entry_key(line) for line in current}
+        unmatched = [
+            line for line in removals if _peer_card_entry_key(line) not in current_keys
+        ]
+        kept = [
+            line for line in current if _peer_card_entry_key(line) not in removal_keys
+        ]
+        kept_keys = {_peer_card_entry_key(line) for line in kept}
+        added = [
+            line
+            for line in additions.entries
+            if _peer_card_entry_key(line) not in kept_keys
+        ]
+        new_card = kept + added
+        removed_count = len(current) - len(kept)
+
+        notes: list[str] = []
+        if additions.rejected_count:
+            total = len(additions.entries) + additions.rejected_count
+            notes.append(
+                additions.rejection_feedback(f"{additions.rejected_count} of {total}")
+            )
+        suffix = "".join(f" {note}" for note in notes)
+
+        # A removal that misses is usually a paraphrase of an entry meant to be
+        # replaced. Applying the rest of the edit would keep the old entry beside
+        # its replacement, so refuse the whole edit instead.
+        if unmatched:
+            listed = "\n".join(
+                f"  - {line[:_REJECTED_SAMPLE_LINE_LIMIT]!r}" for line in unmatched
+            )
+            return (
+                "Not applied: these `remove` entries are not on the card. Copy "
+                + "the exact text from the card and send the whole edit again:\n"
+                + f"{listed}{suffix}"
+            )
+        # A replacement whose new text was rejected would delete the old entry
+        # and add nothing, so refuse the whole edit and show why.
+        if removals and additions.rejected_count:
+            return (
+                "Not applied: an entry in `add` was rejected, so the removals were "
+                + "not applied either (the card is unchanged). Fix the rejected "
+                + f"entries and send the whole edit again.{suffix}"
+            )
+        if not added and not removed_count:
+            # Every removal matched, so nothing was removed only if there were
+            # none, and the valid additions are all on the card already.
+            return f"No change: the card already has every entry to add.{suffix}"
+        # A card set through the API can already hold more than the limit: an
+        # edit may still shrink it or swap entries, but never grow it.
+        ceiling = max(MAX_PEER_CARD_FACTS, len(current))
+        if len(new_card) > ceiling:
+            excess = len(new_card) - ceiling
+            return (
+                f"Not applied: the card would have {len(new_card)} entries and the "
+                + f"limit is {MAX_PEER_CARD_FACTS}. Remove at least {excess} more "
+                + f"entries (the ones that matter least) in the same call.{suffix}"
+            )
+        if not new_card:
+            return f"Not applied: this edit would leave the card empty.{suffix}"
+
+        card_write = await crud.set_peer_card(
+            db,
+            workspace_name=ctx.workspace_name,
+            peer_card=new_card,
+            observer=ctx.observer,
+            observed=ctx.observed,
+            history=ctx.history,
+        )
+        await db.commit()
+        await card_write.post_commit()
+    logger.info(
+        "Edited peer card for %s/%s/%s: +%d -%d",
+        ctx.workspace_name,
+        ctx.observer,
+        ctx.observed,
+        len(added),
+        removed_count,
+    )
+
+    if ctx.run_id and ctx.agent_type and ctx.parent_category:
+        emit(
+            AgentToolPeerCardUpdatedEvent(
+                run_id=ctx.run_id,
+                iteration=get_current_iteration(),
+                parent_category=ctx.parent_category,
+                agent_type=ctx.agent_type,
+                workspace_name=ctx.workspace_name,
+                observer=ctx.observer,
+                observed=ctx.observed,
+                facts_count=len(new_card),
+            )
+        )
+
+    if len(new_card) > MAX_PEER_CARD_FACTS:
+        size = (
+            f"It now has {len(new_card)} entries, over the limit of "
+            + f"{MAX_PEER_CARD_FACTS}: it can shrink but not grow."
+        )
+    else:
+        size = f"It now has {len(new_card)} of {MAX_PEER_CARD_FACTS} entries."
+    return ToolResult(
+        content=(
+            f"Edited peer card for {ctx.observed} by {ctx.observer}: added "
+            + f"{len(added)}, removed {removed_count}. {size}{suffix}"
+        ),
+        metadata={
+            "peer_card_updated": True,
+            "facts_count": len(new_card),
+            "rejected_count": additions.rejected_count,
         },
     )
 
@@ -2057,6 +2345,42 @@ async def _handle_get_recent_observations(
     return f"Found {total_count} recent observations from {scope}:\n\n{repr_str}"
 
 
+async def _handle_get_session_summaries(
+    ctx: ToolContext, tool_input: dict[str, Any]
+) -> "str | ToolResult":
+    """Handle get_session_summaries tool."""
+    # A session summary covers the whole conversation, so it cannot be cut down
+    # to a session allowlist's view of a peer. Fail closed, as get_peer_card does.
+    if ctx.session_allowlist is not None:
+        return (
+            "Session summaries are unavailable for session-scoped queries. "
+            "Use search_memory instead."
+        )
+    limit = _bounded_int(tool_input.get("limit"), 5, hi=10)
+    offset = _bounded_int(tool_input.get("offset"), 0, lo=0, hi=10_000)
+    async with tracked_db("tool.get_session_summaries", read_only=True) as db:
+        rows = await get_recent_peer_summaries(
+            db,
+            ctx.workspace_name,
+            [ctx.observer, ctx.observed],
+            limit=limit,
+            offset=offset,
+        )
+    if not rows:
+        if offset:
+            return f"No session summaries found after the {offset} most recent sessions"
+        return "No session summaries found"
+    parts = [
+        f"Summaries of sessions {offset + 1}-{offset + len(rows)}, most recent first:"
+    ]
+    for session_name, summary in rows:
+        parts.append(
+            f"\n## Session {session_name} (summarized {summary['created_at']})\n"
+            + summary["content"]
+        )
+    return _maybe_truncated_result("\n".join(parts))
+
+
 async def _handle_get_peer_card(ctx: ToolContext, tool_input: dict[str, Any]) -> str:
     """Handle get_peer_card tool."""
     _ = tool_input
@@ -2104,6 +2428,7 @@ async def _handle_delete_observations(
             document_ids=observation_ids,
             observer=ctx.observer,
             observed=ctx.observed,
+            history=ctx.history,
         )
 
     deleted_ids = {doc_id for doc_id, _ in deleted}
@@ -2242,8 +2567,19 @@ async def _handle_get_reasoning_chain(
         return f"ERROR: Invalid direction '{direction}'. Must be 'premises', 'conclusions', or 'both'"
 
     # Get the observation itself
+    # IDs can come from the caller's query, not just scoped search results.
+    # Confine every hop of a named scope's chain to its collection.
+    fetch_chain_documents = (
+        partial(
+            crud.fetch_documents_by_ids, observer=ctx.observer, observed=ctx.observed
+        )
+        if is_scope_peer_name(ctx.observer)
+        else crud.get_documents_by_ids
+    )
     async with tracked_db("tool.get_reasoning_chain", read_only=True) as db:
-        docs = await crud.get_documents_by_ids(db, ctx.workspace_name, [observation_id])
+        docs = await fetch_chain_documents(
+            db, ctx.workspace_name, document_ids=[observation_id]
+        )
         if not docs or not docs[0]:
             return f"ERROR: Observation '{observation_id}' not found"
 
@@ -2259,8 +2595,8 @@ async def _handle_get_reasoning_chain(
         # Get premises/sources if requested
         if direction in ("premises", "both"):
             if level == "deductive" and doc.source_ids:
-                premises = await crud.get_documents_by_ids(
-                    db, ctx.workspace_name, doc.source_ids
+                premises = await fetch_chain_documents(
+                    db, ctx.workspace_name, document_ids=doc.source_ids
                 )
                 _record_conclusion_evidence(ctx, premises)
                 if premises:
@@ -2277,8 +2613,8 @@ async def _handle_get_reasoning_chain(
                         f"\n**Premises:** Referenced {len(doc.source_ids)} premise IDs but none found in database"
                     )
             elif level == "inductive" and doc.source_ids:
-                sources = await crud.get_documents_by_ids(
-                    db, ctx.workspace_name, doc.source_ids
+                sources = await fetch_chain_documents(
+                    db, ctx.workspace_name, document_ids=doc.source_ids
                 )
                 _record_conclusion_evidence(ctx, sources)
                 if sources:
@@ -2331,6 +2667,7 @@ _TOOL_HANDLERS: dict[str, Callable[[ToolContext, dict[str, Any]], Any]] = {
     "create_observations_deductive": _handle_create_observations_deductive,
     "create_observations_inductive": _handle_create_observations_inductive,
     "update_peer_card": _handle_update_peer_card,
+    "edit_peer_card": _handle_edit_peer_card,
     "search_memory": _handle_search_memory,
     "get_observation_context": _handle_get_observation_context,
     "search_messages": _handle_search_messages,
@@ -2338,9 +2675,17 @@ _TOOL_HANDLERS: dict[str, Callable[[ToolContext, dict[str, Any]], Any]] = {
     "get_messages_by_date_range": _handle_get_messages_by_date_range,
     "search_messages_temporal": _handle_search_messages_temporal,
     "get_recent_observations": _handle_get_recent_observations,
+    "get_session_summaries": _handle_get_session_summaries,
     "delete_observations": _handle_delete_observations,
     "get_reasoning_chain": _handle_get_reasoning_chain,
 }
+
+
+def get_tool_handler(
+    tool_name: str,
+) -> Callable[[ToolContext, dict[str, Any]], Any] | None:
+    """Default handler lookup, for `handler_resolver`s that wrap it."""
+    return _TOOL_HANDLERS.get(tool_name)
 
 
 async def create_tool_executor(
@@ -2357,6 +2702,7 @@ async def create_tool_executor(
     session_allowlist: list[str] | None = None,
     handler_resolver: Callable[[str], Any] | None = None,
     evidence: EvidenceAccumulator | None = None,
+    history: DreamHistoryTarget | None = None,
 ) -> Callable[[str, dict[str, Any]], Any]:
     """
     Create a unified tool executor function for all agent operations.
@@ -2386,6 +2732,8 @@ async def create_tool_executor(
         evidence: Optional accumulator that read handlers record the
             conclusions and messages they load into. None means evidence was
             not requested and nothing is collected.
+        history: Dream run that write handlers record their changes to, for
+            Representation History. None records nothing.
 
     Returns:
         An async callable that executes tools with the captured context
@@ -2408,6 +2756,7 @@ async def create_tool_executor(
         agent_type=agent_type,
         parent_category=parent_category,
         evidence=evidence,
+        history=history,
     )
 
     async def execute_tool(tool_name: str, tool_input: dict[str, Any]) -> str:
@@ -2486,7 +2835,9 @@ async def create_tool_executor(
             raise
         except ValueError as e:
             # Recoverable errors (bad input, validation failures) - return to LLM
-            result_str = f"Tool {tool_name} failed with invalid input: {e}"
+            result_str = (
+                f"Tool {tool_name} failed with invalid input: {_describe_tool_error(e)}"
+            )
             is_error = True
             logger.warning(result_str)
         except KeyError as e:
@@ -2498,7 +2849,7 @@ async def create_tool_executor(
             # Unexpected errors - log with full traceback but still return to LLM
             # We don't re-raise because the LLM should be able to continue with other tools
             result_str = (
-                f"Tool {tool_name} failed unexpectedly: {type(e).__name__}: {e}"
+                f"Tool {tool_name} failed unexpectedly: {_describe_tool_error(e)}"
             )
             is_error = True
             logger.error(result_str, exc_info=True)
@@ -2648,7 +2999,7 @@ def _estimate_tokens(text: str) -> int:
         # Use cl100k_base as a stable default — matches the embedding-client
         # fallback. Exact accuracy isn't required; this is a size proxy.
         encoding = tiktoken.get_encoding("cl100k_base")
-        return len(encoding.encode(text))
+        return len(encoding.encode(text, disallowed_special=()))
     except Exception:
         # Fall back to a rough char→token ratio so the field is always populated.
         return max(1, len(text) // 4)

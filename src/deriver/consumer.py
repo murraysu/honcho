@@ -6,8 +6,10 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from src import crud, models
+from src.crud.lifecycle import live_message_row
 from src.dependencies import tracked_db
 from src.deriver.deriver import process_representation_tasks_batch
+from src.deriver.ingest_enqueue import sweep_pending_ingest
 from src.deriver.scope_backfill import (
     process_scope_backfill,
     process_scope_removal,
@@ -15,8 +17,9 @@ from src.deriver.scope_backfill import (
 from src.dreamer import process_dream
 from src.exceptions import ResourceNotFoundException, ValidationException
 from src.models import Message
+from src.organizer.run import refresh_suggestions
 from src.reconciler.backfill import resolve_backfill, run_backfill_cycle
-from src.reconciler.queue_cleanup import cleanup_queue_items
+from src.reconciler.queue_cleanup import cleanup_queue_items, cleanup_write_receipts
 from src.reconciler.sync_vectors import run_vector_reconciliation_cycle
 from src.schemas import ReconcilerType, ResolvedConfiguration
 from src.telemetry.events import (
@@ -32,6 +35,7 @@ from src.utils.queue_payload import (
     RETRY_ATTEMPTS_PAYLOAD_KEY,
     DeletionPayload,
     DreamPayload,
+    OrganizePayload,
     ReconcilerPayload,
     ScopeBackfillPayload,
     ScopeRemovalPayload,
@@ -86,7 +90,9 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 queue_payload,
             )
             raise ValueError(f"Invalid payload structure: {str(e)}") from e
-        await webhook_delivery.deliver_webhook(validated, workspace_name)
+        await webhook_delivery.deliver_webhook(
+            validated, workspace_name, tenant_id=queue_item.tenant_id
+        )
 
     elif task_type == "summary":
         try:
@@ -114,6 +120,7 @@ async def process_item(queue_item: models.QueueItem) -> None:
                     .where(models.Message.workspace_name == workspace_name)
                     .where(models.Message.session_name == validated.session_name)
                     .where(models.Message.id == message_id)
+                    .where(live_message_row())
                 )
                 result = await db.execute(stmt)
 
@@ -135,6 +142,7 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 message_public_id,
                 validated.configuration,
                 queue_item_id=queue_item.id,
+                receipt_id=queue_item.receipt_id,
             )
             log_performance_metrics("summary", f"{workspace_name}_{message_id}")
 
@@ -194,6 +202,19 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 raise ValueError(f"Invalid payload structure: {str(e)}") from e
             await process_scope_removal(validated, workspace_name)
 
+    elif task_type == "organize":
+        with sentry_sdk.start_transaction(name="process_organize_task", op="deriver"):
+            try:
+                OrganizePayload(**queue_payload)
+            except ValidationError as e:
+                logger.error(
+                    "Invalid organize payload received: %s. Payload: %s",
+                    str(e),
+                    queue_payload,
+                )
+                raise ValueError(f"Invalid payload structure: {str(e)}") from e
+            await refresh_suggestions(workspace_name)
+
     else:
         raise ValueError(f"Invalid task type: {task_type}")
 
@@ -210,7 +231,7 @@ async def process_representation_batch(
     hit_batch_token_cap: bool = False,
     was_flush_enabled: bool = False,
     batch_max_tokens: int = 0,
-) -> None:
+) -> dict[str, str]:
     """
     Prepares and processes a batch of messages for representation tasks.
 
@@ -225,15 +246,19 @@ async def process_representation_batch(
         hit_batch_token_cap: whether the queue batcher clamped this batch to fit
         was_flush_enabled: snapshot of DERIVER.FLUSH_ENABLED at fetch time
         batch_max_tokens: DERIVER.REPRESENTATION_BATCH_TARGET_INPUT_TOKENS snapshot
+
+    Returns:
+        The observers whose save failed while another's succeeded, with each
+        error (see process_representation_tasks_batch).
     """
     if not messages or not messages[0]:
         logger.debug("process_representation_batch received no messages")
-        return
+        return {}
 
     if observed is None or observers is None or len(observers) == 0:
         raise ValueError("observed and observers are required for representation tasks")
 
-    await process_representation_tasks_batch(
+    return await process_representation_tasks_batch(
         messages,
         message_level_configuration,
         observers=observers,
@@ -391,6 +416,9 @@ async def process_reconciler(payload: ReconcilerPayload) -> None:
     - sync_vectors: Syncs pending documents/message embeddings to vector store
       and cleans up soft-deleted documents.
     - cleanup_queue: Removes old processed queue items.
+    - prune_dream_history: Marks stale Representation History runs
+      interrupted and, when a retention window is set, prunes runs past it.
+    - enqueue_ingest: Queues ingest records left `pending`.
     - backfill (and legacy per-backfill types): Runs one cycle of a
       registered backfill.
 
@@ -435,6 +463,7 @@ async def process_reconciler(payload: ReconcilerPayload) -> None:
     elif reconciler_type == ReconcilerType.CLEANUP_QUEUE:
         logger.debug("Processing cleanup_queue task")
         deleted_count = await cleanup_queue_items()
+        await cleanup_write_receipts()
 
         duration_ms = (time.perf_counter() - start_time) * 1000
 
@@ -445,6 +474,22 @@ async def process_reconciler(payload: ReconcilerPayload) -> None:
                     queue_items_cleaned=deleted_count,
                     total_duration_ms=duration_ms,
                 )
+            )
+    elif reconciler_type == ReconcilerType.PRUNE_DREAM_HISTORY:
+        pruned_count = await crud.prune_dream_history()
+        if pruned_count > 0:
+            logger.info("Pruned %d dream history runs", pruned_count)
+    elif reconciler_type == ReconcilerType.ENQUEUE_INGEST:
+        swept = await sweep_pending_ingest()
+        if swept.sessions:
+            logger.info(
+                "Ingest sweep: %d sessions, %d records queued, %d orphaned, "
+                + "%d sessions fenced, %d failed",
+                swept.sessions,
+                swept.queued,
+                swept.orphaned,
+                swept.skipped,
+                swept.failed,
             )
     elif (
         backfill := resolve_backfill(reconciler_type, payload.backfill_name)

@@ -44,6 +44,7 @@ system through the deriver, dreamer, and queue, which have no route table to
 enumerate; a gap there would not be caught here.
 """
 
+import datetime
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
@@ -210,6 +211,24 @@ def _b_message(c: TestClient, ws: str, s: str, p: str):
     )
 
 
+def _b_ingest(c: TestClient, ws: str, s: str, p: str):
+    return c.post(
+        f"/v3/workspaces/{ws}/ingest",
+        json={
+            "records": [
+                {
+                    "source": "test",
+                    "source_instance": "policy",
+                    "created_at": "2026-11-04T20:47:00Z",
+                    "content": "hello",
+                    "session_id": s,
+                    "peer_id": p,
+                }
+            ]
+        },
+    )
+
+
 def _b_upload(c: TestClient, ws: str, s: str, p: str):
     return c.post(
         f"/v3/workspaces/{ws}/sessions/{s}/messages/upload",
@@ -292,8 +311,32 @@ def _b_peer_config(c: TestClient, ws: str, s: str, p: str):
     )
 
 
+def _b_dreams_observer(c: TestClient, ws: str, _s: str, p: str):
+    return c.post(f"/v3/workspaces/{ws}/dreams/list", json={"observer_id": p})
+
+
+def _b_dreams_observed(c: TestClient, ws: str, _s: str, p: str):
+    return c.post(f"/v3/workspaces/{ws}/dreams/list", json={"observed_id": p})
+
+
+def _b_ingest_decisions(c: TestClient, ws: str, _s: str, p: str):
+    return c.get(f"/v3/workspaces/{ws}/ingest/decisions", params={"peer_id": p})
+
+
 def _b_peer_config_get(c: TestClient, ws: str, s: str, p: str):
     return c.get(f"/v3/workspaces/{ws}/sessions/{s}/peers/{p}/config")
+
+
+def _b_graph_observer(c: TestClient, ws: str, _s: str, p: str):
+    return c.get(
+        f"/v3/workspaces/{ws}/graph", params={"observer": p, "observed": _OTHER}
+    )
+
+
+def _b_graph_observed(c: TestClient, ws: str, _s: str, p: str):
+    return c.get(
+        f"/v3/workspaces/{ws}/graph", params={"observer": _OTHER, "observed": p}
+    )
 
 
 # A plain peer used for the *other* side of two-position routes, so the position
@@ -437,6 +480,68 @@ POLICY: tuple[Case, ...] = (
         build=_b_queue_status_sender,
         allow_status=(200,),
     ),
+    Case(
+        "POST",
+        f"{_W}/dreams/list",
+        "observer_id",
+        False,
+        reason=_OBSERVER_OK,
+        build=_b_dreams_observer,
+        allow_status=(200,),
+    ),
+    Case(
+        "POST",
+        f"{_W}/dreams/list",
+        "observed_id",
+        False,
+        reason=(
+            "Filter only, on a workspace-key route. It selects recorded dream runs "
+            "and creates no knowledge about a peer; no dream is ever about a scope, "
+            "so the list is empty."
+        ),
+        build=_b_dreams_observed,
+        allow_status=(200,),
+    ),
+    Case(
+        "GET",
+        f"{_W}/graph",
+        "observer",
+        False,
+        reason=(
+            "Observer position on a read-only route that only admin and workspace "
+            "keys reach. The whole-workspace graph already includes every "
+            "perspective and marks scope observers, so naming a scope here returns "
+            "a subset of what the same key can already read."
+        ),
+        build=_b_graph_observer,
+        allow_status=(200,),
+    ),
+    Case(
+        "GET",
+        f"{_W}/graph",
+        "observed",
+        False,
+        reason=(
+            "Filter only, on a read-only route that only admin and workspace keys "
+            "reach. It returns conclusion structure and creates nothing; no "
+            "conclusion is ever about a scope, so the graph is empty."
+        ),
+        build=_b_graph_observed,
+        allow_status=(200,),
+    ),
+    Case(
+        "GET",
+        f"{_W}/ingest/decisions",
+        "peer_id",
+        False,
+        reason=(
+            "Filter only, on a read-only route that only admin and workspace keys "
+            "reach. It selects logged decisions and creates nothing; no link ever "
+            "names a scope, so the list is empty."
+        ),
+        build=_b_ingest_decisions,
+        allow_status=(200,),
+    ),
     # ---- peer identity / membership mutation: never a scope ----
     Case(
         "POST",
@@ -475,6 +580,14 @@ POLICY: tuple[Case, ...] = (
         True,
         refuse_missing=True,
         build=_b_message,
+    ),
+    Case(
+        "POST",
+        f"{_W}/ingest",
+        "peer_id",
+        True,
+        refuse_missing=True,
+        build=_b_ingest,
     ),
     Case(
         "POST",
@@ -849,8 +962,9 @@ def test_refusing_position_rejects_a_real_scope(
 @pytest.mark.parametrize(
     "case", _ALLOWING_EXERCISED, ids=lambda c: f"{c.method}:{c.position}"
 )
-def test_allowing_position_accepts_a_real_scope(
+async def test_allowing_position_accepts_a_real_scope(
     client: TestClient,
+    db_session: AsyncSession,
     sample_data: tuple[Workspace, Peer],
     case: Case,
 ):
@@ -862,6 +976,9 @@ def test_allowing_position_accepts_a_real_scope(
     observer position.
     """
     test_workspace, _ = sample_data
+    # Ingest reads only auto workspaces; the flag changes nothing else here.
+    test_workspace.auto_enabled_at = datetime.datetime.now(datetime.UTC)
+    await db_session.commit()
     session_name, scope_name = _setup(client, test_workspace.name)
     backing = _real_scope(client, test_workspace.name, session_name, scope_name)
 
@@ -896,6 +1013,8 @@ async def test_refusing_position_allows_unflagged_squatter(
     session_name, _ = _setup(client, test_workspace.name)
     squatter = scope_peer_name(str(generate_nanoid()))
     db_session.add(models.Peer(workspace_name=test_workspace.name, name=squatter))
+    # Ingest writes only to auto workspaces; the flag changes nothing else here.
+    test_workspace.auto_enabled_at = datetime.datetime.now(datetime.UTC)
     await db_session.commit()
 
     # Give it a membership so config and removal have a row to act on.
@@ -940,11 +1059,12 @@ async def test_refusing_position_and_a_missing_reserved_name(
     never adopt.
     """
     test_workspace, _ = sample_data
-    session_name, _ = _setup(client, test_workspace.name)
+    workspace_name = test_workspace.name
+    session_name, _ = _setup(client, workspace_name)
     missing = scope_peer_name(str(generate_nanoid()))
 
     assert case.build is not None
-    result = case.build(client, test_workspace.name, session_name, missing)
+    result = case.build(client, workspace_name, session_name, missing)
 
     if case.refuse_missing:
         assert result.status_code == 422, (
@@ -964,7 +1084,7 @@ async def test_refusing_position_and_a_missing_reserved_name(
 
     minted = await db_session.scalar(
         select(models.Peer)
-        .where(models.Peer.workspace_name == test_workspace.name)
+        .where(models.Peer.workspace_name == workspace_name)
         .where(models.Peer.name == missing)
     )
     assert minted is None, (

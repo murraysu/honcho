@@ -1,4 +1,4 @@
-"""Session commands: list, inspect, view, context, summaries, peers, search, representation, metadata."""
+"""Session commands: list, inspect, view, context, summaries, peers, search, representation, metadata, exclude, include."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ import typer
 
 from honcho import HonchoError, Session
 
+from honcho_cli.commands.ingest import set_session_modeled
 from honcho_cli.commands.workspace import _config_to_dict, _handle_error, _raw_list
+from honcho_cli.experimental import experimental
 from honcho_cli.output import print_error, print_result, print_transcript, status, use_json
 from honcho_cli.validation import validate_resource_id
 
@@ -25,6 +27,23 @@ from honcho_cli.common import (
 
 app = typer.Typer(cls=HonchoTyperGroup, help="List, inspect, view, create, delete, and manage conversation sessions and their peers.")
 add_common_options(app)
+
+
+def _summary_to_dict(summary) -> dict | None:
+    """Serialize an SDK ``Summary`` model, which ``json.dumps`` would otherwise stringify."""
+    return summary.model_dump(mode="json") if summary is not None else None
+
+
+def _message_to_dict(m) -> dict:
+    """Serialize an SDK ``Message`` to the CLI's message shape."""
+    return {
+        "id": m.id,
+        "peer_id": m.peer_id,
+        "content": m.content,
+        "token_count": m.token_count,
+        "metadata": m.metadata,
+        "created_at": str(m.created_at),
+    }
 
 
 def _get_session_id(session_id: str | None) -> str:
@@ -132,8 +151,8 @@ def inspect(
             "peers": [{"id": p.id} for p in peers],
             "message_count": msg_page.total,
             "summaries": {
-                "short": summaries.short_summary if hasattr(summaries, "short_summary") else None,
-                "long": summaries.long_summary if hasattr(summaries, "long_summary") else None,
+                "short": _summary_to_dict(summaries.short_summary),
+                "long": _summary_to_dict(summaries.long_summary),
             },
             "configuration": _config_to_dict(sess_config) if sess_config else None,
         }
@@ -334,17 +353,7 @@ def view(
             if not reverse:
                 msgs = list(reversed(msgs))
 
-        items = [
-            {
-                "id": m.id,
-                "peer_id": m.peer_id,
-                "content": m.content,
-                "token_count": m.token_count,
-                "metadata": m.metadata,
-                "created_at": str(m.created_at),
-            }
-            for m in msgs
-        ]
+        items = [_message_to_dict(m) for m in msgs]
     except Exception as e:
         _handle_error(e, "session", sid)
         raise  # unreachable: _handle_error always exits
@@ -394,8 +403,13 @@ def context(
 
     try:
         ctx = sess.context(tokens=tokens, summary=summary)
-        result = ctx.__dict__ if hasattr(ctx, "__dict__") else ctx
-        print_result(result)
+        print_result({
+            "session_id": ctx.session_id,
+            "summary": _summary_to_dict(ctx.summary),
+            "peer_representation": ctx.peer_representation,
+            "peer_card": ctx.peer_card,
+            "messages": [_message_to_dict(m) for m in ctx.messages],
+        })
     except Exception as e:
         _handle_error(e, "session", sid)
 
@@ -418,8 +432,8 @@ def summaries(
         s = sess.summaries()
         result = {
             "session_id": sid,
-            "short_summary": s.short_summary if hasattr(s, "short_summary") else None,
-            "long_summary": s.long_summary if hasattr(s, "long_summary") else None,
+            "short_summary": _summary_to_dict(s.short_summary),
+            "long_summary": _summary_to_dict(s.long_summary),
         }
         print_result(result)
     except Exception as e:
@@ -643,3 +657,31 @@ def set_metadata(
         print_result({"session_id": sid, "metadata": parsed})
     except Exception as e:
         _handle_error(e, "session", sid)
+
+
+@app.command("exclude")
+@experimental
+def exclude_session(
+    ref: str = typer.Argument(help="Number from `honcho ingest status`, session ID, or display name"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Override workspace ID"),
+    json_output: bool = typer.Option(False, "--json", help="Force JSON output"),
+) -> None:
+    """Turn reasoning off for an imported session, such as a noisy channel.
+
+    Use it between `honcho ingest import` and `honcho ingest derive`. Its
+    messages are still stored and summarized; nothing is derived from them.
+    """
+    handle_cmd_flags(json_output=json_output, workspace=workspace)
+    set_session_modeled(ref, False)
+
+
+@app.command("include")
+@experimental
+def include_session(
+    ref: str = typer.Argument(help="Number from `honcho ingest status`, session ID, or display name"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Override workspace ID"),
+    json_output: bool = typer.Option(False, "--json", help="Force JSON output"),
+) -> None:
+    """Turn reasoning back on for an imported session."""
+    handle_cmd_flags(json_output=json_output, workspace=workspace)
+    set_session_modeled(ref, True)

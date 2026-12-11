@@ -21,17 +21,28 @@ from typing import Any
 
 import sentry_sdk
 from nanoid import generate as generate_nanoid
-from sqlalchemy import func, select
 
-from src import crud, models
+from src import crud
 from src.config import settings
 from src.dependencies import tracked_db
+from src.dreamer.dream_scheduler import (
+    WORK_LIST_BACKLOG_KEY,
+    schedule_backlog_dream,
+)
 from src.dreamer.specialists import (
     SPECIALISTS,
     CardRefreshSpecialist,
     SpecialistResult,
 )
 from src.dreamer.surprisal import SurprisalScore  # type: ignore
+from src.dreamer.working_memory import (
+    NOTES_KEY,
+    DreamState,
+    advance_cursor,
+    clear_position,
+    load_dream_state,
+    plan_cursor_move,
+)
 from src.exceptions import SurprisalError
 from src.llm.runtime import CapturedAgentSpan, start_captured_span
 from src.llm.types import LLMTelemetryContext
@@ -68,6 +79,14 @@ class DreamResult:
     total_duration_ms: float
     input_tokens: int
     output_tokens: int
+
+    # Working state shown to the specialists, when the brief or notes are on
+    state: DreamState | None = None
+
+
+def working_memory_enabled() -> bool:
+    """Whether dreams keep the cursor: needed by the work list and by notes."""
+    return settings.DREAM.BRIEF_ENABLED or settings.DREAM.NOTES_MODE != "off"
 
 
 def _start_dream_trace(
@@ -224,6 +243,22 @@ async def run_dream(
             accumulate_metric(task_name, "surprisal_error", str(e), "blob")
             # Specialists will explore freely without hints
 
+    # Loaded once for both specialists, so deduction's writes don't change the
+    # work list induction is shown and the cursor advances once per dream.
+    state: DreamState | None = None
+    if working_memory_enabled():
+        try:
+            state = await load_dream_state(
+                workspace_name,
+                observer=observer,
+                observed=observed,
+                include_work_list=settings.DREAM.BRIEF_ENABLED,
+            )
+        except Exception as e:
+            logger.error(
+                f"[{run_id}] Loading dream working state failed: {e}", exc_info=True
+            )
+
     # Specialist phase wrapped in try/finally so DreamRunEvent ALWAYS emits —
     # both for graceful failures (specialist raises Exception) AND unexpected
     # exceptions including CancelledError. The orphaned-child-event problem
@@ -240,6 +275,14 @@ async def run_dream(
     total_iterations = 0
     total_input_tokens = 0
     total_output_tokens = 0
+    history = await crud.open_run(
+        run_id=run_id,
+        workspace_name=workspace_name,
+        observer=observer,
+        observed=observed,
+        dream_type=dream_type,
+        trigger_reason=trigger_reason,
+    )
     try:
         # Run deduction specialist (manages its own DB sessions)
         logger.info(f"[{run_id}] Running deduction specialist")
@@ -255,6 +298,8 @@ async def run_dream(
                 parent_run_id=run_id,
                 session_id=resolved_session_id,
                 queue_item_id=queue_item_id,
+                state=state,
+                history=history,
             )
             logger.info(
                 f"[{run_id}] Deduction completed: {deduction_result.content[:200]}..."
@@ -285,6 +330,8 @@ async def run_dream(
                 parent_run_id=run_id,
                 session_id=resolved_session_id,
                 queue_item_id=queue_item_id,
+                state=state,
+                history=history,
             )
             logger.info(
                 f"[{run_id}] Induction completed: {induction_result.content[:200]}..."
@@ -311,6 +358,10 @@ async def run_dream(
         # schema-validation surprises during partial state.
         if duration_ms == 0.0:
             duration_ms = (time.perf_counter() - start_time) * 1000
+        if history is not None:
+            await crud.close_run(
+                history.run_id, succeeded=deduction_success and induction_success
+            )
         if dream_trace is not None:
             dream_trace.end(
                 output={
@@ -369,6 +420,7 @@ async def run_dream(
         total_duration_ms=duration_ms,
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
+        state=state,
     )
 
 
@@ -388,8 +440,10 @@ async def run_card_refresh_dream(
     Run a lightweight card-only refresh dream.
 
     Runs a single CardRefreshSpecialist restricted to peer-card tools
-    (get_recent_observations, search_memory, update_peer_card) with a low
-    tool-iteration cap. It never creates or deletes observations.
+    (get_recent_observations, search_memory, get_session_summaries,
+    edit_peer_card, update_peer_card; a rebuild only the last) with a low
+    tool-iteration cap, higher for a rebuild. It never creates or deletes
+    observations.
 
     Args:
         workspace_name: Workspace identifier
@@ -397,8 +451,9 @@ async def run_card_refresh_dream(
         observed: Observed peer name
         session_name: Session identifier if specified
         rebuild: When True the existing card is NOT injected into the prompt
-            and the specialist rebuilds it solely from observations present in
-            the collection (used after removals).
+            and the specialist rebuilds it from the observations present in the
+            collection (used after removals). It reads session summaries only
+            to find candidates and keeps entries a current observation supports.
     """
     if not settings.DREAM.ENABLED:
         return None
@@ -446,6 +501,14 @@ async def run_card_refresh_dream(
         session_id=resolved_session_id,
         dream_type=dream_type,
     )
+    history = await crud.open_run(
+        run_id=run_id,
+        workspace_name=workspace_name,
+        observer=observer,
+        observed=observed,
+        dream_type=dream_type,
+        trigger_reason=trigger_reason,
+    )
     try:
         specialist = CardRefreshSpecialist(rebuild=rebuild)
         try:
@@ -458,6 +521,7 @@ async def run_card_refresh_dream(
                 parent_run_id=run_id,
                 session_id=resolved_session_id,
                 queue_item_id=queue_item_id,
+                history=history,
             )
             logger.info(
                 f"[{run_id}] Card refresh completed: {specialist_result.content[:200]}..."
@@ -484,6 +548,8 @@ async def run_card_refresh_dream(
         # deduction-family run, so its outcome rides on deduction_success.
         if duration_ms == 0.0:
             duration_ms = (time.perf_counter() - start_time) * 1000
+        if history is not None:
+            await crud.close_run(history.run_id, succeeded=specialist_success)
         if dream_trace is not None:
             dream_trace.end(
                 output=specialist_result.content if specialist_result else None,
@@ -604,6 +670,25 @@ DREAM: {payload.dream_type} documents for {workspace_name}/{payload.observer}/{p
                         + f"duration={result.total_duration_ms:.0f}ms"
                     )
 
+                    any_succeeded = result.deduction_success or result.induction_success
+                    all_succeeded = (
+                        result.deduction_success and result.induction_success
+                    )
+                    # Work-list conclusions this dream left for the next one.
+                    # They are kept out of the recorded count, so the scheduler
+                    # still sees them as new, and a follow-up dream is
+                    # scheduled for them below.
+                    backlog = 0
+                    if working_memory_enabled() and result.state is not None:
+                        _, backlog = plan_cursor_move(
+                            result.state,
+                            any_specialist_succeeded=any_succeeded,
+                            all_specialists_succeeded=all_succeeded,
+                        )
+                    # When nothing ran, the next dream waits for new
+                    # conclusions rather than retrying on a timer.
+                    follow_up = backlog if any_succeeded else 0
+
                     # Both guard fields advance together only on successful consolidation.
                     now_iso = datetime.now(UTC).isoformat()
                     async with tracked_db("dream.guard_pair_write") as db:
@@ -614,22 +699,48 @@ DREAM: {payload.dream_type} documents for {workspace_name}/{payload.observer}/{p
                             observed=payload.observed,
                             with_for_update=True,
                         )
-                        count_stmt = select(func.count(models.Document.id)).where(
-                            models.Document.workspace_name == workspace_name,
-                            models.Document.observer == payload.observer,
-                            models.Document.observed == payload.observed,
-                            models.Document.level == "explicit",
-                        )
-                        current_explicit_count = int(await db.scalar(count_stmt) or 0)
+                        current_explicit_count = collection.explicit_count
                         dream_meta = dict(collection.internal_metadata.get("dream", {}))
                         dream_meta["last_dream_at"] = now_iso
-                        dream_meta["last_dream_document_count"] = current_explicit_count
+                        dream_meta["last_dream_document_count"] = max(
+                            0, current_explicit_count - backlog
+                        )
+                        dream_meta[WORK_LIST_BACKLOG_KEY] = follow_up
+                        update_data: dict[str, Any] = {"dream": dream_meta}
+                        if not working_memory_enabled():
+                            # This dream won't move the cursor, so a stored
+                            # position would be stale when it is turned back on.
+                            cleared = clear_position(
+                                collection.internal_metadata.get(NOTES_KEY)
+                            )
+                            if cleared is not None:
+                                update_data[NOTES_KEY] = cleared
                         await crud.update_collection_internal_metadata(
                             db,
                             workspace_name,
                             payload.observer,
                             payload.observed,
-                            update_data={"dream": dream_meta},
+                            update_data=update_data,
+                        )
+
+                    # Skipped only when nothing ran and nothing was shown.
+                    if working_memory_enabled() and (
+                        any_succeeded or result.state is not None
+                    ):
+                        await advance_cursor(
+                            workspace_name,
+                            observer=payload.observer,
+                            observed=payload.observed,
+                            state=result.state,
+                            run_id=result.run_id,
+                            any_specialist_succeeded=any_succeeded,
+                            all_specialists_succeeded=all_succeeded,
+                        )
+                    if follow_up:
+                        await schedule_backlog_dream(
+                            workspace_name,
+                            observer=payload.observer,
+                            observed=payload.observed,
                         )
 
             case DreamType.CARD_REFRESH:
